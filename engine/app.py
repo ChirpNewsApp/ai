@@ -27,33 +27,65 @@ def generate(prompt, steps, guidance, progress=gr.Progress()):
         glb=os.path.join(folder,'model.glb'); obj=os.path.join(folder,'model.obj')
         asset.export(glb); asset.export(obj)
         return glb,[glb,obj,ply]
-from fastapi import FastAPI, HTTPException, Header, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-import secrets, zipfile, io, shutil
+import secrets, zipfile, io, shutil, time
 import uvicorn
-TOKEN=secrets.token_urlsafe(24)
-api=FastAPI()
-api.add_middleware(CORSMiddleware,allow_origins=['*'],allow_methods=['GET','POST','OPTIONS'],allow_headers=['*'])
-@api.middleware('http')
-async def private_network(request, call_next):
-    response=await call_next(request)
-    response.headers['Access-Control-Allow-Private-Network']='true'
-    return response
+api=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
+api.add_middleware(CORSMiddleware,allow_origins=['https://modelforge-ai-jaxonconnerlepa-3180.vercel.app'],allow_methods=['GET','POST'],allow_headers=['Content-Type'])
 class Job(BaseModel):
     prompt: str=Field(min_length=1,max_length=500)
     steps: int=Field(default=32,ge=16,le=64)
     guidance: float=Field(default=15,ge=5,le=20)
-@api.post('/generate')
-def run(job:Job, x_engine_token:str=Header(default='')):
-    if not secrets.compare_digest(x_engine_token,TOKEN): raise HTTPException(401,'Invalid engine token')
-    glb, files=generate(job.prompt,job.steps,job.guidance,progress=lambda *a,**k:None)
+jobs={}
+guard=threading.Lock()
+last={}
+def worker(key,job):
     try:
-        out=io.BytesIO()
-        with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as z:
-            for f in files: z.write(f,os.path.basename(f))
-        return Response(out.getvalue(),media_type='application/zip')
-    finally: shutil.rmtree(os.path.dirname(glb),ignore_errors=True)
+        glb,files=generate(job.prompt,job.steps,job.guidance,progress=lambda *a,**k:None)
+        try:
+            out=io.BytesIO()
+            with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as z:
+                for f in files: z.write(f,os.path.basename(f))
+            result={'status':'ready','data':out.getvalue(),'at':time.monotonic()}
+        finally: shutil.rmtree(os.path.dirname(glb),ignore_errors=True)
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        result={'status':'error','at':time.monotonic()}
+    with guard: jobs[key]=result
+@api.get('/health')
+def health(): return {'online':True}
+@api.post('/generate',status_code=202)
+def run(job:Job,request:Request):
+    if not job.prompt.strip(): raise HTTPException(400,'Enter a prompt')
+    ip=request.headers.get('cf-connecting-ip','local')
+    now=time.monotonic()
+    with guard:
+        for k in list(jobs):
+            if jobs[k]['status']!='running' and now-jobs[k]['at']>900: del jobs[k]
+        for k in list(last):
+            if now-last[k]>60: del last[k]
+        if any(j['status']=='running' for j in jobs.values()): raise HTTPException(429,'Engine busy. Try again later.')
+        if len(jobs)>=10 or now-last.get(ip,-100)<60: raise HTTPException(429,'Please try again later.')
+        key=secrets.token_urlsafe(24)
+        last[ip]=now
+        jobs[key]={'status':'running','at':now}
+        threading.Thread(target=worker,args=(key,job),daemon=True).start()
+    return {'id':key}
+@api.get('/jobs/{key}')
+def status(key:str):
+    with guard:
+        j=jobs.get(key)
+        if not j: raise HTTPException(404,'Job expired')
+        return {'status':j['status']}
+@api.get('/jobs/{key}/download')
+def download(key:str):
+    with guard:
+        j=jobs.get(key)
+        if not j or j['status']!='ready': raise HTTPException(404,'Not ready')
+        return Response(j['data'],media_type='application/zip')
 if __name__=='__main__':
-    print('\nENGINE TOKEN: '+TOKEN+'\nKeep this window open.\n',flush=True)
+    print('Public engine starting on port 7860. Keep this window open.',flush=True)
     uvicorn.run(api,host='127.0.0.1',port=7860)
