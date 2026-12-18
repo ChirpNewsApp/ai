@@ -1,0 +1,2 @@
+# ModelForge AI
+Vercel hosts the static website only. On your Mac install Python 3.11 and Git, then run `bash engine/start.command`. Paste the token printed in Terminal into the website on the same Mac. Keep the engine running and allow browser local network access if prompted. Never expose the engine publicly. If blocked, run `python3 -m http.server 8080 --bind 127.0.0.1 --directory public` from the repo and open http://127.0.0.1:8080. CPU generation can be slow; Shap-E produces basic meshes, not photorealistic assets. Mac generation has not been tested.
